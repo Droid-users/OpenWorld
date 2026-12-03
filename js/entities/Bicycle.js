@@ -15,6 +15,10 @@ export class Bicycle {
         this.isGrounded = true;
         this.hopCooldown = 0;
         this.isParked = false;
+        this.suspensionY = null;
+        this.lean = 0;
+        this.pitch = 0;
+        this.crashCooldown = 0;
 
         // Gearbox: 1 (Climbing) to 5 (High Speed)
         this.currentGear = 2;
@@ -242,40 +246,29 @@ export class Bicycle {
         this.condition = Math.min(100, this.condition + amount);
     }
 
+    static moveToward(current, target, maxDelta) {
+        if (Math.abs(target - current) <= maxDelta) return target;
+        return current + Math.sign(target - current) * maxDelta;
+    }
+
     update(dt, input, worldHeightFn, surfaceType, playerStamina) {
-        // Cooldowns
         if (this.hopCooldown > 0) this.hopCooldown -= dt;
+        if (this.crashCooldown > 0) this.crashCooldown -= dt;
 
-        // Determine surface friction multiplier
-        let surfaceDrag = 1.0;
-        let maxSpeedMultiplier = 1.0;
-        if (surfaceType === 'Dirt' || surfaceType === 'Gravel') {
-            surfaceDrag = 1.25;
-            maxSpeedMultiplier = 0.85;
-        } else if (surfaceType === 'Mud') {
-            surfaceDrag = 2.4;
-            maxSpeedMultiplier = 0.55;
-        } else if (surfaceType === 'Sand') {
-            surfaceDrag = 3.0;
-            maxSpeedMultiplier = 0.45;
-        } else if (surfaceType === 'Water') {
-            surfaceDrag = 4.5;
-            maxSpeedMultiplier = 0.3;
-        }
+        // Surface grip: how much of the power actually reaches the ground
+        let grip = 1.0;
+        if (surfaceType === 'Dirt' || surfaceType === 'Gravel') grip = 0.9;
+        else if (surfaceType === 'Mud') grip = 0.58;
+        else if (surfaceType === 'Sand') grip = 0.48;
+        else if (surfaceType === 'Water') grip = 0.32;
+        if (this.upgrades.tires === 2) grip = Math.min(1, grip * 1.12);
+        if (this.upgrades.tires === 3) grip = Math.min(1, grip * 1.25);
 
-        // Tire upgrade bonus
-        if (this.upgrades.tires === 2) surfaceDrag *= 0.85;
-        if (this.upgrades.tires === 3) surfaceDrag *= 0.7;
-
-        // Durability effect on rolling resistance
-        if (this.condition < 30) surfaceDrag *= 1.35;
-
-        // Gear ratio calculations
         const gearRatio = this.gearRatios[this.currentGear];
-        const maxGearSpeed = 4.0 + gearRatio * 4.2; // Base m/s max per gear
+        const baseMaxSpeed = 3.9 + gearRatio * 4.1; // m/s per gear
 
-        // Slope calculation
-        const forwardOffset = 1.5;
+        // Terrain slope under the bicycle
+        const forwardOffset = 1.4;
         const frontY = worldHeightFn(
             this.position.x + Math.sin(this.rotation) * forwardOffset,
             this.position.z + Math.cos(this.rotation) * forwardOffset
@@ -283,111 +276,134 @@ export class Bicycle {
         const currentY = worldHeightFn(this.position.x, this.position.z);
         const slopeGrade = (frontY - currentY) / forwardOffset; // positive = uphill
 
-        // Pedal acceleration
-        let pedalForce = 0;
-        if (input.forward && playerStamina > 5) {
-            // Lower gears give higher climbing force against slope
-            const climbingTorque = (6 - this.currentGear) * 2.2;
-            const sprintMult = input.sprint ? 1.5 : 1.0;
-            pedalForce = (12.0 + climbingTorque) * sprintMult;
+        const maxSpeed = baseMaxSpeed * (0.68 + grip * 0.32) * (this.condition < 30 ? 0.9 : 1.0);
+        const pedaling = input.forward && playerStamina > 2;
 
-            // Uphill penalty reduced in Gear 1-2
-            if (slopeGrade > 0.05) {
-                pedalForce -= slopeGrade * 35.0 / gearRatio;
-            }
+        if (pedaling) {
+            const sprintMult = input.sprint ? 1.18 : 1.0;
+            const climbPenalty = 1 - Math.min(0.6, Math.max(0, slopeGrade) * 1.9);
+            const target = maxSpeed * sprintMult * climbPenalty;
+            const accel = (input.sprint ? 4.4 : 2.9) * (0.72 + grip * 0.28);
+            this.speed = Bicycle.moveToward(this.speed, target, accel * dt);
         } else if (input.backward) {
-            // Reverse / back-pedaling
-            pedalForce = -4.0;
+            this.speed = Bicycle.moveToward(this.speed, -1.5, 2.0 * dt);
+        } else {
+            // Coasting: rolling resistance and air drag bleed off speed smoothly
+            const resistance = (0.85 + 0.028 * this.speed * this.speed) * (1.35 - grip * 0.35);
+            if (Math.abs(this.speed) < resistance * dt) this.speed = 0;
+            else this.speed -= Math.sign(this.speed) * resistance * dt;
         }
 
-        // Downhill free-rolling momentum
-        if (slopeGrade < -0.02) {
-            pedalForce += Math.abs(slopeGrade) * 18.0;
+        // Gravity along the slope
+        if (Math.abs(slopeGrade) > 0.008) {
+            this.speed -= slopeGrade * 6.4 * dt * (0.6 + grip * 0.4);
         }
 
-        // Braking
-        let brakeForce = 0;
+        // Brakes are decisive and never flip direction
         if (input.brake) {
-            const brakePower = this.upgrades.brakes === 2 ? 32.0 : 20.0;
-            brakeForce = Math.sign(this.speed) * brakePower;
+            const brakePower = this.upgrades.brakes === 2 ? 15.0 : 10.5;
+            this.speed = Bicycle.moveToward(this.speed, 0, brakePower * dt);
         }
 
-        // Drag & Rolling Resistance
-        const aeroDrag = 0.08 * this.speed * Math.abs(this.speed);
-        const rollingResistance = (1.5 * surfaceDrag) * Math.sign(this.speed);
-
-        // Net Acceleration
-        const totalForce = pedalForce - brakeForce - aeroDrag - rollingResistance;
-        const mass = 80 + (this.upgrades.frame === 3 ? 15 : 0); // rider + bike mass
-        const accel = totalForce / (mass * 0.1);
-
-        this.speed += accel * dt;
-
-        // Clamp speed to gear & surface limits
-        const effectiveMaxSpeed = maxGearSpeed * maxSpeedMultiplier * (input.sprint ? 1.25 : 1.0);
-        this.speed = Math.max(-2.5, Math.min(effectiveMaxSpeed, this.speed));
-
-        // Auto-stop near zero
-        if (!input.forward && !input.backward && Math.abs(this.speed) < 0.25) {
-            this.speed = 0;
-        }
-
+        this.speed = Math.max(-2.5, Math.min(17.0, this.speed));
         this.speedKmh = this.speed * 3.6;
 
-        // Steering & Turning
-        const steerSpeed = 2.4;
+        // Steering confidence falls as speed rises, so fast riding stays stable
         let targetSteer = 0;
-        if (input.left) targetSteer = 0.55;
-        if (input.right) targetSteer = -0.55;
+        if (input.left) targetSteer += 0.5;
+        if (input.right) targetSteer -= 0.5;
+        this.steerAngle += (targetSteer - this.steerAngle) * Math.min(1, 12 * dt);
+        this.frontFork.rotation.y = this.steerAngle;
 
-        // Steer angle smoothing
-        this.steerAngle += (targetSteer - this.steerAngle) * Math.min(1.0, 10 * dt);
-
-        // Turn rate depends on moving speed
-        if (Math.abs(this.speed) > 0.1) {
-            const turnRate = this.steerAngle * Math.min(1.4, Math.abs(this.speed) * 0.35);
-            this.rotation += turnRate * dt * steerSpeed * Math.sign(this.speed);
+        const speedAbs = Math.abs(this.speed);
+        const canPivot = speedAbs < 0.7;
+        if (speedAbs > 0.12 || canPivot) {
+            const turnAuthority = 1.15 / (1 + speedAbs * 0.10);
+            this.rotation += this.steerAngle * turnAuthority * dt * (this.speed < -0.1 ? -1 : 1);
         }
 
-        // Move position
+        // Integrate with wall sliding instead of riding through buildings
         const moveX = Math.sin(this.rotation) * this.speed * dt;
         const moveZ = Math.cos(this.rotation) * this.speed * dt;
-        this.position.x += moveX;
-        this.position.z += moveZ;
+        const radius = 0.55;
+        const wg = this.game.worldGen;
+        let nx = this.position.x + moveX;
+        let nz = this.position.z + moveZ;
 
-        // Vertical Physics (Gravity & Hopping)
+        if (!wg.isBlocked(nx, nz, radius)) {
+            this.position.x = nx;
+            this.position.z = nz;
+        } else {
+            const canX = Math.abs(moveX) > 1e-5 && !wg.isBlocked(nx, this.position.z, radius);
+            const canZ = Math.abs(moveZ) > 1e-5 && !wg.isBlocked(this.position.x, nz, radius);
+
+            if (canX) {
+                // Slide along the wall instead of stopping dead
+                this.position.x = nx;
+                this.speed *= 0.9;
+            } else if (canZ) {
+                this.position.z = nz;
+                this.speed *= 0.9;
+            } else {
+                this.handleCrash();
+                this.game.renderer.addShake(0.035);
+            }
+        }
+
+        // Stay inside the playable valley
+        const clampedX = Math.max(-246, Math.min(246, this.position.x));
+        const clampedZ = Math.max(-246, Math.min(246, this.position.z));
+        if (clampedX !== this.position.x || clampedZ !== this.position.z) {
+            this.position.x = clampedX;
+            this.position.z = clampedZ;
+            this.speed *= 0.5;
+        }
+
+        // Suspension: snap up over rises, settle gently into dips
         const groundHeight = worldHeightFn(this.position.x, this.position.z);
+        if (this.suspensionY === null) this.suspensionY = groundHeight;
+
         if (!this.isGrounded) {
-            this.verticalVelocity -= 14.0 * dt; // Gravity
+            this.verticalVelocity -= 16.0 * dt;
             this.position.y += this.verticalVelocity * dt;
             if (this.position.y <= groundHeight) {
                 this.position.y = groundHeight;
+                this.suspensionY = groundHeight;
                 this.verticalVelocity = 0;
                 this.isGrounded = true;
+                this.game.renderer.addShake(0.05);
             }
         } else {
-            this.position.y = groundHeight;
+            if (groundHeight > this.suspensionY) {
+                this.suspensionY = groundHeight;
+            } else {
+                this.suspensionY += (groundHeight - this.suspensionY) * Math.min(1, 9 * dt);
+            }
+            this.position.y = this.suspensionY;
         }
 
-        // Apply to 3D mesh
+        // Apply to 3D mesh with smooth body lean and pitch
         this.mesh.position.copy(this.position);
         this.mesh.rotation.y = this.rotation;
 
-        // Lean slightly into turns
-        const leanAngle = -this.steerAngle * (Math.abs(this.speed) / 10.0) * 0.4;
-        this.mesh.rotation.z = leanAngle;
+        const targetLean = -this.steerAngle * Math.min(1, speedAbs / 9) * 0.5;
+        this.lean += (targetLean - this.lean) * Math.min(1, 9 * dt);
+        this.mesh.rotation.z = this.lean;
 
-        // Steer fork
-        if (this.frontFork) {
-            this.frontFork.rotation.y = this.steerAngle;
-        }
+        const targetPitch = -Math.max(-0.35, Math.min(0.35, slopeGrade)) * 0.55;
+        this.pitch += (targetPitch - this.pitch) * Math.min(1, 8 * dt);
+        this.mesh.rotation.x = this.pitch;
 
         // Rotate wheels & pedals
         const wheelRotSpeed = (this.speed / 0.34) * dt;
         if (this.rearWheel) this.rearWheel.rotation.x += wheelRotSpeed;
         if (this.frontWheel) this.frontWheel.rotation.x += wheelRotSpeed;
-        if (this.crankGroup && Math.abs(this.speed) > 0.2) {
-            this.crankGroup.rotation.x += (this.speed / (0.34 * gearRatio)) * dt;
+        if (this.crankGroup) {
+            if (pedaling) {
+                this.crankGroup.rotation.x += (0.9 + Math.abs(this.speed) * 0.2) * dt * 1.6;
+            } else if (Math.abs(this.speed) > 0.4) {
+                this.crankGroup.rotation.x += (this.speed / (0.34 * gearRatio)) * dt;
+            }
         }
 
         // Dynamo Charging
@@ -397,7 +413,23 @@ export class Bicycle {
         }
 
         // Durability wear over distance & rough terrain
-        const wearRate = (0.015 * surfaceDrag) * (Math.abs(this.speed) / 10.0);
+        const wearRate = (0.012 * (1.6 - grip)) * (Math.abs(this.speed) / 9.0);
         this.condition = Math.max(0, this.condition - wearRate * dt);
+    }
+
+    handleCrash() {
+        const impact = Math.abs(this.speedKmh);
+        this.speed = -this.speed * 0.25;
+
+        if (impact > 14 && this.crashCooldown <= 0) {
+            const damage = Math.floor(impact * (this.upgrades.frame === 3 ? 0.7 : 1.0));
+            const player = this.game.player;
+            player.vitals.health = Math.max(0, player.vitals.health - damage);
+            this.condition = Math.max(0, this.condition - damage * 0.7);
+            this.crashCooldown = 1.3;
+            this.game.ui.showToast(`⚠️ Crash into debris! -${damage} Health`);
+            this.game.audio.playHop();
+            this.game.renderer.addShake(0.22);
+        }
     }
 }

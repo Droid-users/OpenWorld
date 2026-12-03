@@ -932,3 +932,26 @@ kbd {
         display: none;
     }
 }
+
+/* --- HUD layout polish: keep the control legend clear of the corner panels --- */
+#hud-survival,
+#hud-bike {
+    bottom: 112px;
+}
+
+.key-shortcuts {
+    flex-wrap: wrap;
+    max-width: 60%;
+    row-gap: 6px;
+}
+
+@media (max-height: 780px) {
+    .key-shortcuts {
+        display: none;
+    }
+}
+
+/* The compass/nav readout is absolutely positioned like the other HUD panels */
+#hud-nav {
+    position: absolute;
+}

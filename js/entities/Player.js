@@ -13,6 +13,10 @@ export class Player {
         this.sprintSpeed = 6.2;
         this.speed = 0;
         this.walkCycle = 0;
+        this.velocity = new THREE.Vector3();
+        this._moveDir = new THREE.Vector3();
+        this._desiredVel = new THREE.Vector3();
+        this.footBob = 0;
 
         // Survival Vitals
         this.vitals = {
@@ -159,112 +163,155 @@ export class Player {
 
     mountBicycle(bicycle) {
         this.isRiding = true;
+        this.velocity.set(0, 0, 0);
         this.mesh.parent?.remove(this.mesh);
         bicycle.mesh.add(this.mesh);
         this.mesh.position.set(0, 0, 0);
         this.mesh.rotation.set(0, 0, 0);
         this.pelvis.position.set(0, 0.82, -0.22);
+        this.position.copy(bicycle.position);
+        this.rotation = bicycle.rotation;
     }
 
     dismountBicycle(scene, bicycle) {
         this.isRiding = false;
         bicycle.mesh.remove(this.mesh);
         scene.add(this.mesh);
-        // Position rider beside the bicycle
+        // Step off to the left of the bicycle
         this.position.copy(bicycle.position).add(
-            new this.THREE.Vector3(-0.6 * Math.cos(bicycle.rotation), 0, 0.6 * Math.sin(bicycle.rotation))
+            new this.THREE.Vector3(-0.7 * Math.cos(bicycle.rotation), 0, 0.7 * Math.sin(bicycle.rotation))
         );
         this.rotation = bicycle.rotation;
+        this.velocity.set(0, 0, 0);
         this.mesh.position.copy(this.position);
-        this.mesh.rotation.y = this.rotation;
+        this.mesh.rotation.set(0, this.rotation, 0);
         this.pelvis.position.set(0, 0.82, 0);
     }
 
     update(dt, input, bicycle, worldHeightFn, currentSurface) {
         const v = this.vitals;
+        const THREE = this.THREE;
 
         if (this.isRiding) {
-            // RIDING MODE IK ANIMATION
+            // ----- RIDING POSTURE -----
             const isSprinting = input.sprint && Math.abs(bicycle.speed) > 2;
+            const targetLean = isSprinting ? 0.62 : 0.34;
+            this.torso.rotation.x += (targetLean - this.torso.rotation.x) * Math.min(1, dt * 7);
+            this.pelvis.position.y += ((isSprinting ? 0.92 : 0.82) - this.pelvis.position.y) * Math.min(1, dt * 7);
+            this.pelvis.position.z += ((isSprinting ? -0.16 : -0.22) - this.pelvis.position.z) * Math.min(1, dt * 7);
 
-            // Lean torso forward when fast or sprinting
-            this.torso.rotation.x = isSprinting ? 0.65 : 0.35;
-            this.pelvis.position.y = isSprinting ? 0.92 : 0.82;
-            this.pelvis.position.z = isSprinting ? -0.16 : -0.22;
+            // Arms reach for the bars
+            this.leftArm.rotation.x = 0.65 + bicycle.steerAngle * 0.3;
+            this.rightArm.rotation.x = 0.65 - bicycle.steerAngle * 0.3;
 
-            // Arm reaching to handlebars
-            this.leftArm.rotation.x = 0.65 + (bicycle.steerAngle * 0.3);
-            this.rightArm.rotation.x = 0.65 - (bicycle.steerAngle * 0.3);
-
-            // Animate pedaling legs based on crank angle
-            const crankAngle = bicycle.crankGroup ? bicycle.crankGroup.rotation.x : 0;
+            // Pedal stroke follows the crank
+            const crankAngle = bicycle.crankGroup ? -bicycle.crankGroup.rotation.x : 0;
             this.leftThigh.rotation.x = Math.sin(crankAngle) * 0.5 + 0.4;
             this.leftShin.rotation.x = Math.max(0, -Math.sin(crankAngle) * 0.8);
             this.rightThigh.rotation.x = Math.sin(crankAngle + Math.PI) * 0.5 + 0.4;
             this.rightShin.rotation.x = Math.max(0, -Math.sin(crankAngle + Math.PI) * 0.8);
 
-            // Stamina drain from pedaling
+            // Stamina drain from pedalling
             if (input.forward) {
-                const drainMultiplier = isSprinting ? 12.0 : 4.0;
+                const drainMultiplier = isSprinting ? 10.0 : 3.2;
                 v.stamina = Math.max(0, v.stamina - drainMultiplier * dt);
             } else {
-                // Stamina recovery when coasting
-                v.stamina = Math.min(v.maxStamina, v.stamina + 8.0 * dt);
+                v.stamina = Math.min(v.maxStamina, v.stamina + 7.5 * dt);
             }
 
-            // Sync world coordinates
+            // Sync world coordinates with the bicycle
             this.position.copy(bicycle.position);
             this.rotation = bicycle.rotation;
 
         } else {
-            // ON-FOOT WALKING / RUNNING MODE
-            let moveSpeed = input.sprint ? this.sprintSpeed : this.walkSpeed;
-            let moveDir = new this.THREE.Vector3();
+            // ----- ON-FOOT MOVEMENT (camera relative) -----
+            const camYaw = this.game.renderer.cameraYaw;
+            const fwd = input.forward ? 1 : 0;
+            const back = input.backward ? 1 : 0;
+            const left = input.left ? 1 : 0;
+            const right = input.right ? 1 : 0;
 
-            if (input.forward) moveDir.z += 1;
-            if (input.backward) moveDir.z -= 1;
-            if (input.left) moveDir.x += 1;
-            if (input.right) moveDir.x -= 1;
+            // Forward is where the camera looks, right is camera-right
+            this._moveDir.set(
+                Math.sin(camYaw) * (fwd - back) - Math.cos(camYaw) * (right - left),
+                0,
+                Math.cos(camYaw) * (fwd - back) + Math.sin(camYaw) * (right - left)
+            );
 
-            if (moveDir.lengthSq() > 0) {
-                moveDir.normalize();
-                const targetRot = Math.atan2(moveDir.x, moveDir.z);
-                this.rotation = targetRot;
+            const moving = this._moveDir.lengthSq() > 0.001;
+            const canSprint = input.sprint && v.stamina > 2;
+            const desiredSpeed = moving ? (canSprint ? this.sprintSpeed : this.walkSpeed) : 0;
 
-                this.position.x += Math.sin(this.rotation) * moveSpeed * dt;
-                this.position.z += Math.cos(this.rotation) * moveSpeed * dt;
-
-                // Walk cycle animation
-                this.walkCycle += dt * (input.sprint ? 14 : 9);
-                this.leftThigh.rotation.x = Math.sin(this.walkCycle) * 0.6;
-                this.rightThigh.rotation.x = -Math.sin(this.walkCycle) * 0.6;
-                this.leftArm.rotation.x = -Math.sin(this.walkCycle) * 0.5;
-                this.rightArm.rotation.x = Math.sin(this.walkCycle) * 0.5;
-
-                // Stamina drain
-                if (input.sprint) {
-                    v.stamina = Math.max(0, v.stamina - 10.0 * dt);
-                }
+            if (moving) {
+                this._moveDir.normalize();
+                this._desiredVel.copy(this._moveDir).multiplyScalar(desiredSpeed);
             } else {
-                // Standing idle
-                this.leftThigh.rotation.x = 0;
-                this.rightThigh.rotation.x = 0;
-                this.leftArm.rotation.x = 0;
-                this.rightArm.rotation.x = 0;
-                v.stamina = Math.min(v.maxStamina, v.stamina + 12.0 * dt);
+                this._desiredVel.set(0, 0, 0);
             }
 
+            // Walk acceleration / deceleration
+            this.velocity.lerp(this._desiredVel, 1 - Math.exp(-(moving ? 11 : 14) * dt));
+            this.speed = this.velocity.length();
+
+            // Smoothly face the movement direction
+            if (this.speed > 0.15) {
+                const targetRot = Math.atan2(this.velocity.x, this.velocity.z);
+                let diff = targetRot - this.rotation;
+                diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+                this.rotation += diff * Math.min(1, dt * 12);
+            }
+
+            // Integrate position with simple obstacle blocking
+            const nextX = this.position.x + this.velocity.x * dt;
+            const nextZ = this.position.z + this.velocity.z * dt;
+            const worldGen = this.game.worldGen;
+            if (!worldGen.isBlocked(nextX, nextZ, 0.35)) {
+                this.position.x = nextX;
+                this.position.z = nextZ;
+            } else {
+                if (!worldGen.isBlocked(nextX, this.position.z, 0.35)) {
+                    this.position.x = nextX;
+                } else {
+                    this.velocity.x *= 0.2;
+                }
+                if (!worldGen.isBlocked(this.position.x, nextZ, 0.35)) {
+                    this.position.z = nextZ;
+                } else {
+                    this.velocity.z *= 0.2;
+                }
+            }
+
+            // Stay inside the world
+            this.position.x = THREE.MathUtils.clamp(this.position.x, -246, 246);
+            this.position.z = THREE.MathUtils.clamp(this.position.z, -246, 246);
             this.position.y = worldHeightFn(this.position.x, this.position.z);
+
+            // Walk cycle & body bob
+            this.walkCycle += dt * this.speed * 2.6;
+            const stride = Math.min(1, this.speed / this.walkSpeed);
+            this.leftThigh.rotation.x = Math.sin(this.walkCycle) * 0.65 * stride;
+            this.rightThigh.rotation.x = -Math.sin(this.walkCycle) * 0.65 * stride;
+            this.leftArm.rotation.x = -Math.sin(this.walkCycle) * 0.5 * stride;
+            this.rightArm.rotation.x = Math.sin(this.walkCycle) * 0.5 * stride;
+            this.torso.rotation.x += ((this.speed > this.walkSpeed + 0.5 ? 0.2 : 0.04) - this.torso.rotation.x) * Math.min(1, dt * 6);
+
+            this.footBob = Math.abs(Math.sin(this.walkCycle)) * 0.05 * stride;
             this.mesh.position.copy(this.position);
-            this.mesh.rotation.y = this.rotation;
+            this.mesh.position.y += this.footBob;
+            this.mesh.rotation.set(0, this.rotation, 0);
+
+            if (canSprint && moving) {
+                v.stamina = Math.max(0, v.stamina - 9.0 * dt);
+            } else {
+                v.stamina = Math.min(v.maxStamina, v.stamina + 10.0 * dt);
+            }
         }
 
-        // Natural Metabolic Drain (Hunger, Thirst, Fatigue)
+        // Natural metabolic drain
         v.hunger = Math.max(0, v.hunger - 0.08 * dt);
         v.thirst = Math.max(0, v.thirst - 0.14 * dt);
         v.fatigue = Math.min(100, v.fatigue + 0.04 * dt);
 
-        // Starvation & Dehydration Health Damage
         if (v.hunger <= 0 || v.thirst <= 0) {
             v.health = Math.max(0, v.health - 1.5 * dt);
         }

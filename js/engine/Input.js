@@ -1,4 +1,4 @@
-// Input Manager - Keyboard, Mouse Look, Pointer Lock & Touch
+// Input Manager - Keyboard, Mouse Look, Pointer Lock & Focus Safety
 export class InputManager {
     constructor() {
         this.keys = {};
@@ -7,6 +7,23 @@ export class InputManager {
         this.isMouseDown = false;
         this.lastMouse = { x: 0, y: 0 };
         this.callbacks = {};
+        this.lookSensitivity = 1.0;
+
+        this.actionMap = {
+            'KeyE': 'interact',
+            'KeyF': 'mountToggle',
+            'KeyL': 'lightToggle',
+            'KeyB': 'bell',
+            'KeyJ': 'hop',
+            'KeyM': 'mapToggle',
+            'KeyI': 'inventoryToggle',
+            'KeyQ': 'journalToggle',
+            'Escape': 'pauseToggle',
+            'KeyP': 'pauseToggle'
+        };
+        this.gearMap = {
+            'Digit1': 1, 'Digit2': 2, 'Digit3': 3, 'Digit4': 4, 'Digit5': 5
+        };
 
         this.setupKeyboard();
         this.setupMouse();
@@ -24,32 +41,44 @@ export class InputManager {
     }
 
     setupKeyboard() {
+        const tracked = new Set([
+            'KeyW', 'KeyA', 'KeyS', 'KeyD',
+            'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+            'ShiftLeft', 'ShiftRight', 'Space'
+        ]);
+
         window.addEventListener('keydown', (e) => {
-            const key = e.key.toLowerCase();
-            this.keys[key] = true;
+            const isEditable = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable);
+            if (isEditable) return;
+
             this.keys[e.code] = true;
+            this.keys[e.key.toLowerCase()] = true;
 
-            // Trigger single action events
-            if (e.key === 'e' || e.key === 'E') this.emit('interact');
-            if (e.key === 'f' || e.key === 'F') this.emit('mountToggle');
-            if (e.key === 'l' || e.key === 'L') this.emit('lightToggle');
-            if (e.key === 'b' || e.key === 'B') this.emit('bell');
-            if (e.key === 'j' || e.key === 'J') this.emit('hop');
-            if (e.key === 'm' || e.key === 'M') this.emit('mapToggle');
-            if (e.key === 'i' || e.key === 'I') this.emit('inventoryToggle');
-            if (e.key === 'q' || e.key === 'Q') this.emit('journalToggle');
-            if (e.key === 'Escape') this.emit('pauseToggle');
+            // Stop page scrolling from the in-game keys
+            if (tracked.has(e.code)) e.preventDefault();
 
-            // Gear shifting (1-5)
-            if (['1', '2', '3', '4', '5'].includes(e.key)) {
-                this.emit('gearChange', parseInt(e.key, 10));
+            if (e.repeat) return; // hold keys should not spam actions
+
+            if (this.actionMap[e.code]) {
+                this.emit(this.actionMap[e.code]);
+            } else if (this.gearMap[e.code]) {
+                this.emit('gearChange', this.gearMap[e.code]);
             }
-        });
+        }, { passive: false });
 
         window.addEventListener('keyup', (e) => {
-            const key = e.key.toLowerCase();
-            this.keys[key] = false;
             this.keys[e.code] = false;
+            this.keys[e.key.toLowerCase()] = false;
+        });
+
+        // Never leave a key stuck down when focus leaves the page
+        const releaseAll = () => {
+            this.keys = {};
+            this.isMouseDown = false;
+        };
+        window.addEventListener('blur', releaseAll);
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) releaseAll();
         });
     }
 
@@ -57,14 +86,17 @@ export class InputManager {
         document.addEventListener('pointerlockchange', () => {
             this.isPointerLocked = document.pointerLockElement !== null;
         });
+        document.addEventListener('pointerlockerror', () => {
+            this.isPointerLocked = false;
+        });
 
         window.addEventListener('mousemove', (e) => {
             if (this.isPointerLocked) {
-                this.mouseDelta.x += e.movementX;
-                this.mouseDelta.y += e.movementY;
+                this.mouseDelta.x += e.movementX * this.lookSensitivity;
+                this.mouseDelta.y += e.movementY * this.lookSensitivity;
             } else if (this.isMouseDown) {
-                this.mouseDelta.x += e.clientX - this.lastMouse.x;
-                this.mouseDelta.y += e.clientY - this.lastMouse.y;
+                this.mouseDelta.x += (e.clientX - this.lastMouse.x) * this.lookSensitivity;
+                this.mouseDelta.y += (e.clientY - this.lastMouse.y) * this.lookSensitivity;
                 this.lastMouse.x = e.clientX;
                 this.lastMouse.y = e.clientY;
             }
@@ -84,12 +116,14 @@ export class InputManager {
     }
 
     requestPointerLock(element) {
-        if (!this.isPointerLocked && element.requestPointerLock) {
-            try {
-                element.requestPointerLock();
-            } catch (err) {
-                // Ignore silent browser restrictions
+        if (!element || this.isPointerLocked || !element.requestPointerLock) return;
+        try {
+            const result = element.requestPointerLock();
+            if (result && typeof result.catch === 'function') {
+                result.catch(() => {});
             }
+        } catch (err) {
+            // Browser may refuse during cooldown — user can click the canvas to retry
         }
     }
 
@@ -99,28 +133,32 @@ export class InputManager {
         }
     }
 
+    isDown(...codes) {
+        return codes.some(code => !!this.keys[code] || !!this.keys[code.toLowerCase()]);
+    }
+
     get forward() {
-        return !!(this.keys['w'] || this.keys['arrowup'] || this.keys['KeyW']);
+        return this.isDown('KeyW', 'ArrowUp', 'w');
     }
 
     get backward() {
-        return !!(this.keys['s'] || this.keys['arrowdown'] || this.keys['KeyS']);
+        return this.isDown('KeyS', 'ArrowDown', 's');
     }
 
     get left() {
-        return !!(this.keys['a'] || this.keys['arrowleft'] || this.keys['KeyA']);
+        return this.isDown('KeyA', 'ArrowLeft', 'a');
     }
 
     get right() {
-        return !!(this.keys['d'] || this.keys['arrowright'] || this.keys['KeyD']);
+        return this.isDown('KeyD', 'ArrowRight', 'd');
     }
 
     get sprint() {
-        return !!(this.keys['shift'] || this.keys['ShiftLeft'] || this.keys['ShiftRight']);
+        return this.isDown('ShiftLeft', 'ShiftRight', 'shift');
     }
 
     get brake() {
-        return !!(this.keys[' '] || this.keys['Space']);
+        return this.isDown('Space', ' ');
     }
 
     consumeMouseDelta() {

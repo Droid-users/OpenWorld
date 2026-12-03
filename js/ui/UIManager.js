@@ -125,7 +125,7 @@ export class UIManager {
 
         // Telemetry
         const displaySpeed = p.isRiding ? Math.round(Math.abs(b.speedKmh)) : Math.round(p.speed * 3.6);
-        this.el.speed.innerHTML = `${displaySpeed} <small>KM/H</small>`;
+        this.el.speed.textContent = `${displaySpeed}`;
         this.el.bikeCondition.textContent = `BIKE INTEGRITY: ${Math.round(b.condition)}%`;
         this.el.surface.textContent = `SURFACE: ${this.game.currentSurface.toUpperCase()}`;
         this.el.travelMode.textContent = p.isRiding ? 'RIDING BICYCLE' : 'ON FOOT';
@@ -272,6 +272,9 @@ export class UIManager {
     closeModal() {
         this.activeModal = null;
         this.el.modalOverlay.classList.add('hidden');
+        if (this.game.started) {
+            this.game.input.requestPointerLock(this.game.renderer.webgl.domElement);
+        }
     }
 
     openMenu() {
@@ -531,6 +534,8 @@ export class UIManager {
         `;
 
         this.el.modalBody.innerHTML = html;
+        this.activeModal = 'dialogue';
         this.el.modalOverlay.classList.remove('hidden');
+        this.game.input.exitPointerLock();
     }
 }

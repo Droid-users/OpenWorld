@@ -1,5 +1,5 @@
 // Main Game Engine Bootstrap & Orchestrator
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js';
+import * as THREE from './vendor/three.module.js';
 import { LOCATIONS } from './world/Locations.js';
 import { AudioSystem } from './engine/Audio.js';
 import { InputManager } from './engine/Input.js';
@@ -23,6 +23,9 @@ class GameEngine {
         this.selectedCountryId = 'india';
         this.currentSurface = 'Dirt';
         this.lastTime = performance.now();
+        this.accumulator = 0;
+        this.hudTimer = 0;
+        this.worldGroup = null;
 
         // Core Subsystems
         this.audio = new AudioSystem();
@@ -48,10 +51,14 @@ class GameEngine {
         // Hide Boot Screen
         const boot = document.getElementById('boot-loader');
         if (boot) boot.classList.add('hidden');
+
+        // Render the menu backdrop and keep a single animation loop alive
+        this.dayNight.initLights(this.renderer.scene);
+        this.loopRunning = true;
+        requestAnimationFrame((t) => this.loop(t));
     }
 
     setupEventListeners() {
-        // Input events
         this.input.on('mountToggle', () => {
             if (!this.started) return;
             if (this.player.isRiding) {
@@ -72,6 +79,7 @@ class GameEngine {
         });
 
         this.input.on('interact', () => {
+            if (!this.started || this.ui.activeModal) return;
             this.ui.handleInteractKey();
         });
 
@@ -122,6 +130,13 @@ class GameEngine {
                 this.ui.closeModal();
             } else {
                 this.ui.openMenu();
+            }
+        });
+
+        // Clicking the canvas re-captures the mouse after a menu closes
+        this.renderer.webgl.domElement.addEventListener('click', () => {
+            if (this.started && !this.ui.activeModal) {
+                this.input.requestPointerLock(this.renderer.webgl.domElement);
             }
         });
     }
@@ -194,52 +209,53 @@ class GameEngine {
         this.started = true;
         this.audio.init();
 
-        // 1. Build 3D World for selected country
-        this.renderer.scene.clear();
+        // 1. Fresh scene: keep sky/stars, rebuild lights, weather and world
+        this.renderer.resetWorld();
         this.dayNight.initLights(this.renderer.scene);
         this.weather.setupParticles();
 
-        const worldGroup = this.worldGen.generate(this.currentCountry);
-        this.renderer.scene.add(worldGroup);
+        this.worldGroup = this.worldGen.generate(this.currentCountry);
+        this.renderer.scene.add(this.worldGroup);
 
-        // 2. Setup Bicycle and Player
-        this.bicycle.position.set(0, this.worldGen.getHeight(0, 0), 0);
+        // 2. Bicycle and rider, parked just up the road from the campfire
+        const startZ = 5.5;
+        this.bicycle.position.set(0, this.worldGen.getHeight(0, startZ), startZ);
         this.bicycle.rotation = 0;
         this.bicycle.speed = 0;
+        this.bicycle.speedKmh = 0;
+        this.bicycle.suspensionY = null;
+        this.bicycle.isGrounded = true;
         this.renderer.scene.add(this.bicycle.mesh);
-
         this.player.mountBicycle(this.bicycle);
 
-        // 3. Spawn Wildlife
+        // 3. Wildlife
         this.wildlife.spawnAnimalsForCountry(this.currentCountry, (x, z) => this.worldGen.getHeight(x, z));
         this.renderer.scene.add(this.wildlife.group);
 
-        // 4. Setup Quest & Lore
+        // 4. Expedition & lore
         this.quest.loadQuestForCountry(this.currentCountry);
-        if (this.currentCountry.documents) {
+        if (this.currentCountry.documents && this.quest.collectedDocuments.length === 0) {
             this.currentCountry.documents.forEach(doc => this.quest.collectDocument(doc));
         }
 
-        // 5. Initial Weather
+        // 5. Weather
         this.weather.setWeather(this.currentCountry.weatherTypes[0] || 'Clear');
 
-        // 6. Apply Saved Game if continuing
+        // 6. Saved journey
         if (isLoadedSave) {
             const data = this.save.load();
             if (data) this.save.applySaveData(data);
         }
 
-        // Close Menu, Show HUD
         this.ui.closeMenu();
         this.ui.updateQuestHUD();
         this.ui.showToast(`Arrived in ${this.currentCountry.name}. Safe travels.`);
 
-        // Request Pointer Lock on Canvas
         this.input.requestPointerLock(this.renderer.webgl.domElement);
 
-        // Start Loop
+        this.accumulator = 0;
         this.lastTime = performance.now();
-        requestAnimationFrame((t) => this.loop(t));
+        this.hudTimer = 0;
     }
 
     tuneBike(type) {
@@ -288,64 +304,94 @@ class GameEngine {
         this.ui.renderWorkshop();
     }
 
+    activePosition() {
+        return this.player.isRiding ? this.bicycle.position : this.player.position;
+    }
+
+    // Fixed-step simulation keeps handling identical on every frame rate
+    simulate(dt) {
+        if (!this.started) return;
+
+        const activePos = this.activePosition();
+        this.currentSurface = this.worldGen.getSurface(
+            activePos.x,
+            activePos.z,
+            this.weather.currentWeather
+        );
+
+        const heightFn = (x, z) => this.worldGen.getHeight(x, z);
+
+        if (this.player.isRiding) {
+            this.bicycle.update(dt, this.input, heightFn, this.currentSurface, this.player.vitals.stamina);
+            this.player.update(dt, this.input, this.bicycle, heightFn, this.currentSurface);
+        } else {
+            this.player.update(dt, this.input, this.bicycle, heightFn, this.currentSurface);
+        }
+
+        this.wildlife.update(dt, activePos, this.bicycle.speedKmh, heightFn);
+        this.survival.update(dt, this.player, this.bicycle, this.weather, this.currentSurface);
+    }
+
+    renderFrame(dt) {
+        if (!this.started) {
+            this.dayNight.update(dt);
+            this.renderer.render();
+            return;
+        }
+
+        const activePos = this.activePosition();
+        const heightFn = (x, z) => this.worldGen.getHeight(x, z);
+
+        this.dayNight.update(dt);
+        this.weather.update(dt, activePos);
+
+        this.audio.update(
+            dt,
+            this.bicycle.speedKmh,
+            this.currentSurface,
+            this.weather.currentWeather,
+            this.dayNight.isNight,
+            this.player.isRiding,
+            this.input.brake
+        );
+
+        // Camera
+        const mouseDelta = this.input.consumeMouseDelta();
+        this.renderer.setSpeedKmh(this.player.isRiding ? Math.abs(this.bicycle.speedKmh) : 0);
+        this.renderer.updateCamera(
+            dt,
+            activePos,
+            this.player.isRiding ? this.bicycle.rotation : this.player.rotation,
+            mouseDelta,
+            this.player.isRiding,
+            heightFn
+        );
+
+        // HUD (throttled so DOM writes never cost us frames)
+        this.hudTimer += dt;
+        if (this.hudTimer >= 0.08) {
+            this.hudTimer = 0;
+            this.ui.updateHUD();
+        }
+
+        this.renderer.render();
+    }
+
     loop(now) {
-        const dt = Math.min(0.1, (now - this.lastTime) / 1000);
+        const rawDt = Math.min(0.1, (now - this.lastTime) / 1000);
         this.lastTime = now;
 
-        if (this.started) {
-            // Determine terrain surface
-            const activePos = this.player.isRiding ? this.bicycle.position : this.player.position;
-            this.currentSurface = this.worldGen.getSurface(
-                activePos.x,
-                activePos.z,
-                this.weather.currentWeather
-            );
-
-            // Update Systems
-            const heightFn = (x, z) => this.worldGen.getHeight(x, z);
-
-            if (this.player.isRiding) {
-                this.bicycle.update(dt, this.input, heightFn, this.currentSurface, this.player.vitals.stamina);
-                this.player.update(dt, this.input, this.bicycle, heightFn, this.currentSurface);
-            } else {
-                this.player.update(dt, this.input, this.bicycle, heightFn, this.currentSurface);
-            }
-
-            // Wildlife AI
-            this.wildlife.update(dt, activePos, this.bicycle.speedKmh, heightFn);
-
-            // Survival, DayNight, Weather
-            this.survival.update(dt, this.player, this.bicycle, this.weather, this.currentSurface);
-            this.dayNight.update(dt);
-            this.weather.update(dt, activePos);
-
-            // Audio synthesis
-            this.audio.update(
-                dt,
-                this.bicycle.speedKmh,
-                this.currentSurface,
-                this.weather.currentWeather,
-                this.dayNight.isNight,
-                this.player.isRiding,
-                this.input.brake
-            );
-
-            // Camera follow
-            const mouseDelta = this.input.consumeMouseDelta();
-            this.renderer.updateCamera(
-                dt,
-                activePos,
-                this.player.isRiding ? this.bicycle.rotation : this.player.rotation,
-                mouseDelta,
-                this.player.isRiding
-            );
-
-            // HUD
-            this.ui.updateHUD();
-
-            // Render 3D frame
-            this.renderer.render();
+        const STEP = 1 / 60;
+        this.accumulator += rawDt;
+        let steps = 0;
+        while (this.accumulator >= STEP && steps < 5) {
+            this.simulate(STEP);
+            this.accumulator -= STEP;
+            steps++;
         }
+        if (steps === 5) this.accumulator = 0; // drop backlog after a stall
+
+        this.renderFrame(rawDt);
 
         requestAnimationFrame((t) => this.loop(t));
     }
